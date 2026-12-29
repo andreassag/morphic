@@ -253,8 +253,18 @@ export function dupCloseModal() {
     if (modal) modal.classList.remove('active');
 }
 
+let dupDeleteInFlight = false;
+
 export async function dupExecuteDelete() {
-    if (selectedDupFiles.size === 0) return;
+    if (dupDeleteInFlight || selectedDupFiles.size === 0) return;
+
+    const confirmBtn = document.getElementById('dupConfirmDeleteBtn');
+    const origBtnHtml = confirmBtn ? confirmBtn.innerHTML : '';
+    dupDeleteInFlight = true;
+    if (confirmBtn) {
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = '⏳ Moving to Trash...';
+    }
 
     const filesToDelete = Array.from(selectedDupFiles);
     try {
@@ -289,6 +299,12 @@ export async function dupExecuteDelete() {
         }
     } catch (err) {
         showToast(err.message, 'error');
+    } finally {
+        dupDeleteInFlight = false;
+        if (confirmBtn) {
+            confirmBtn.disabled = false;
+            confirmBtn.innerHTML = origBtnHtml || '🗑️ Move to Trash';
+        }
     }
 }
 

@@ -138,19 +138,39 @@
             <!-- Video Container + Codec + Extension -->
             <div id="convVideoDropdowns" style="display:none;align-items:center;gap:6px;flex-wrap:wrap;">
                 <span class="badge-label">Container:</span>
-                <select id="convBatchContainer" onchange="convOnBatchContainerChange()"></select>
+                <select id="convBatchContainer" onchange="convOnBatchContainerChange()">
+                    <option value="MP4" selected>MP4</option>
+                    <option value="Matroska">Matroska</option>
+                    <option value="WebM">WebM</option>
+                </select>
                 <span class="badge-label">Codec:</span>
-                <select id="convBatchCodec"></select>
+                <select id="convBatchCodec">
+                    <option value="h264" selected>H.264 (AVC)</option>
+                    <option value="h265">H.265 (HEVC)</option>
+                    <option value="av1">AV1</option>
+                </select>
                 <span class="badge-label">Ext:</span>
-                <select id="convBatchExt"></select>
+                <select id="convBatchExt">
+                    <option value=".mp4" selected>.mp4</option>
+                    <option value=".m4v">.m4v</option>
+                </select>
             </div>
             <!-- Image Format Dropdown -->
             <div id="convImageDropdown" style="display:none;align-items:center;gap:6px;">
                 <span class="badge-label">Target Format:</span>
                 <select id="convBatchTarget">
-                    <option value="" disabled selected>Loading…</option>
+                    <option value=".webp" selected>WEBP (.webp)</option>
+                    <option value=".avif">AVIF (.avif)</option>
+                    <option value=".jpg">JPG (.jpg)</option>
+                    <option value=".png">PNG (.png)</option>
+                    <option value=".gif">GIF (.gif)</option>
+                    <option value=".bmp">BMP (.bmp)</option>
+                    <option value=".tif">TIF (.tif)</option>
                 </select>
             </div>
+            <label class="checkbox-label" style="display:flex;align-items:center;gap:6px;font-size:13px;white-space:nowrap;cursor:pointer;" title="Move source file to Safe Trash after successful conversion">
+                <input type="checkbox" id="convBulkDeleteOrig"> Trash original
+            </label>
             <button class="btn btn-primary btn-sm" id="convBatchBtn" onclick="convConvertBatch()">🔄 Convert Selected</button>
             <button class="btn btn-danger btn-sm" onclick="convDeleteBatch()">🗑️ Move to Trash</button>
         </div>

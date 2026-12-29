@@ -96,6 +96,17 @@ func (s *JobStore[T]) Get(id string) (*T, bool) {
 	return job, ok
 }
 
+// List returns a snapshot of all jobs currently in the store.
+func (s *JobStore[T]) List() []*T {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*T, 0, len(s.jobs))
+	for _, job := range s.jobs {
+		out = append(out, job)
+	}
+	return out
+}
+
 // Delete removes a job and its cancellation function by ID.
 func (s *JobStore[T]) Delete(id string) {
 	s.mu.Lock()

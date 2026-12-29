@@ -27,7 +27,7 @@ services:
       # MORPHIC_DRIVE_* variables in .env accordingly. Verify with: ls /d/storage (or /mnt/d/storage).
       - ${MORPHIC_DRIVE_C:-/mnt/c}:/mnt/c
       - ${MORPHIC_DRIVE_D:-/mnt/d}:/mnt/d
-      - ${MORPHIC_DRIVE_E:-/mnt/e}:/mnt/e
+      - ${MORPHIC_DRIVE_E:-/mnt/i}:/mnt/i
       - ${MORPHIC_DRIVE_F:-/mnt/f}:/mnt/f
     depends_on:
       postgres:

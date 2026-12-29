@@ -212,6 +212,21 @@ func TestVideoConversions_nonEmpty(t *testing.T) {
 	}
 }
 
+func TestImageConversions_heicAndRawSupport(t *testing.T) {
+	for _, ext := range []string{".heic", ".cr2", ".dng", ".nef", ".raw"} {
+		targets, ok := converter.ImageConversions[ext]
+		if !ok || len(targets) == 0 {
+			t.Errorf("expected conversions for %s, got none", ext)
+		}
+	}
+}
+
+func TestIsValidTargetExt_ico(t *testing.T) {
+	if !converter.IsValidTargetExt(".ico") {
+		t.Error("expected .ico to be a valid target extension")
+	}
+}
+
 // ── Input validation ─────────────────────────────────────────────────────────
 
 func TestConvertImage_relativePath(t *testing.T) {

@@ -35,6 +35,27 @@
     background: var(--surface2);
 }
 
+.conv-file-table tbody tr[data-path] {
+    cursor: pointer;
+}
+
+.conv-file-table tbody tr.selected td {
+    background: var(--accent-dim);
+}
+
+.conv-file-table tbody tr.selected:hover td {
+    background: rgba(108, 123, 247, 0.22);
+}
+
+.conv-file-table tbody tr.selected td:first-child {
+    box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.conv-file-table .conv-file-name:hover {
+    color: var(--accent);
+    text-decoration: underline;
+}
+
 .badge {
     display: inline-block;
     padding: 3px 8px;

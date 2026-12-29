@@ -330,7 +330,7 @@ func validateImageTargetExt(targetExt string) (string, error) {
 
 	ext := shared.NormaliseExt(normaliseTargetExt(targetExt))
 	switch ext {
-	case ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".webp", ".avif":
+	case ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".webp", ".avif", ".ico":
 		return ext, nil
 	default:
 		return "", fmt.Errorf("unsupported target extension: %s", targetExt)
@@ -539,7 +539,17 @@ func ConvertVideo(ctx context.Context, source, targetExt, codec, hwaccel, output
 }
 
 func buildVideoCmd(bin, source, dest, encoder string, av1CRF int, br int64) []string {
-	args := []string{"-y", "-i", shared.PathForBin(bin, source), "-c:v", encoder, "-c:a", "aac"}
+	audioCodec := "aac"
+	if strings.ToLower(filepath.Ext(dest)) == ".webm" {
+		if ffmpegHasEncoder(context.Background(), bin, "libopus") {
+			audioCodec = "libopus"
+		} else if ffmpegHasEncoder(context.Background(), bin, "opus") {
+			audioCodec = "opus"
+		} else {
+			audioCodec = "libvorbis"
+		}
+	}
+	args := []string{"-y", "-i", shared.PathForBin(bin, source), "-c:v", encoder, "-c:a", audioCodec}
 
 	isAV1 := strings.Contains(encoder, "av1")
 	if isAV1 {

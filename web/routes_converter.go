@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
@@ -20,7 +21,16 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-var conversionStore = shared.NewJobStore[conversionJob]()
+var (
+	conversionStore = shared.NewJobStore[conversionJob]()
+
+	activeConvFilesMu sync.Mutex
+	activeConvFiles   = make(map[string]string)
+
+	// convertFileFunc and moveToTrashFunc allow tests to stub external steps deterministically.
+	convertFileFunc = converter.ConvertFile
+	moveToTrashFunc = trash.MoveToTrash
+)
 
 // ConversionResult stores the conversion result of a single file.
 type ConversionResult struct {
@@ -33,17 +43,19 @@ type ConversionResult struct {
 	OriginalSizeFmt string `json:"original_size_fmt,omitempty"`
 	NewSizeFmt      string `json:"new_size_fmt,omitempty"`
 	SourceDeleted   bool   `json:"source_deleted"`
+	DeleteError     string `json:"delete_error,omitempty"`
 	TrashPath       string `json:"trash_path,omitempty"`
 }
 
 type conversionJob struct {
 	shared.Job
-	mu          sync.RWMutex
-	Total       int                `json:"total"`
-	Completed   int                `json:"completed"`
-	CurrentFile string             `json:"current_file"`
-	Results     []ConversionResult `json:"results"`
-	Pool        *pgxpool.Pool      `json:"-"`
+	mu             sync.RWMutex
+	Total          int                `json:"total"`
+	Completed      int                `json:"completed"`
+	CurrentFile    string             `json:"current_file"`
+	DeleteOriginal bool               `json:"delete_original"`
+	Results        []ConversionResult `json:"results"`
+	Pool           *pgxpool.Pool      `json:"-"`
 }
 
 func newConversionJob(total int, pool *pgxpool.Pool) *conversionJob {
@@ -69,6 +81,7 @@ func registerConverterRoutes(r *gin.Engine, pool *pgxpool.Pool) {
 	{
 		g.POST("/scan", handleConverterScan)
 		g.GET("/formats", handleConverterFormats)
+		g.GET("/active", handleConverterActive)
 		g.POST("/convert", func(c *gin.Context) { handleConverterConvert(c, pool) })
 		g.GET("/progress/:id", handleConverterProgress)
 		g.POST("/progress/:id/cancel", handleConverterCancel)
@@ -155,6 +168,7 @@ func handleConverterConvert(c *gin.Context, pool *pgxpool.Pool) {
 		return
 	}
 
+	seen := make(map[string]struct{}, len(req.Files))
 	var validatedFiles []string
 	for _, f := range req.Files {
 		safePath, err := shared.ValidateMediaFilePath(f)
@@ -162,6 +176,10 @@ func handleConverterConvert(c *gin.Context, pool *pgxpool.Pool) {
 			respondError(c, http.StatusBadRequest, "INVALID_PATH", "Invalid or unsafe file path: "+f+" ("+err.Error()+")")
 			return
 		}
+		if _, dup := seen[safePath]; dup {
+			continue
+		}
+		seen[safePath] = struct{}{}
 		validatedFiles = append(validatedFiles, safePath)
 	}
 	req.Files = validatedFiles
@@ -173,6 +191,15 @@ func handleConverterConvert(c *gin.Context, pool *pgxpool.Pool) {
 
 	job := newConversionJob(len(req.Files), pool)
 	job.Status = shared.JobStatusRunning
+	job.DeleteOriginal = req.DeleteOriginal
+
+	if conflicts, conflictJobID := claimActiveConvFiles(job.ID, req.Files); len(conflicts) > 0 {
+		msg := fmt.Sprintf("%d file(s) are already queued or converting in active job %s (e.g. %s)",
+			len(conflicts), conflictJobID, filepath.Base(conflicts[0]))
+		respondError(c, http.StatusConflict, "ACTIVE_JOB_CONFLICT", msg)
+		return
+	}
+
 	conversionStore.Set(job.ID, job)
 
 	if pool != nil {
@@ -194,8 +221,55 @@ func handleConverterConvert(c *gin.Context, pool *pgxpool.Pool) {
 	c.JSON(http.StatusAccepted, gin.H{"job_id": job.ID})
 }
 
+type convDeleteFailure struct {
+	Path  string `json:"path"`
+	Error string `json:"error"`
+}
+
+func claimActiveConvFiles(jobID string, files []string) ([]string, string) {
+	activeConvFilesMu.Lock()
+	defer activeConvFilesMu.Unlock()
+
+	var conflicts []string
+	var firstOwner string
+	for _, f := range files {
+		if owner, busy := activeConvFiles[f]; busy {
+			conflicts = append(conflicts, f)
+			if firstOwner == "" {
+				firstOwner = owner
+			}
+		}
+	}
+	if len(conflicts) > 0 {
+		return conflicts, firstOwner
+	}
+	for _, f := range files {
+		activeConvFiles[f] = jobID
+	}
+	return nil, ""
+}
+
+func releaseActiveConvFile(jobID, file string) {
+	activeConvFilesMu.Lock()
+	defer activeConvFilesMu.Unlock()
+	if activeConvFiles[file] == jobID {
+		delete(activeConvFiles, file)
+	}
+}
+
+func releaseActiveConvFiles(jobID string, files []string) {
+	activeConvFilesMu.Lock()
+	defer activeConvFilesMu.Unlock()
+	for _, f := range files {
+		if activeConvFiles[f] == jobID {
+			delete(activeConvFiles, f)
+		}
+	}
+}
+
 func runConversion(ctx context.Context, job *conversionJob, files []string, targetExt, imgTargetExt, vidTargetExt, codec, hwaccel string, deleteOriginal bool, av1CRF int) {
 	defer func() {
+		releaseActiveConvFiles(job.ID, files)
 		job.mu.Lock()
 		job.CurrentFile = ""
 		if job.DoneAt.IsZero() {
@@ -206,6 +280,7 @@ func runConversion(ctx context.Context, job *conversionJob, files []string, targ
 
 	total := len(files)
 	var deletedSources []string
+	var deleteFailures []convDeleteFailure
 
 	for i, source := range files {
 		select {
@@ -241,6 +316,7 @@ func runConversion(ctx context.Context, job *conversionJob, files []string, targ
 				Status: "error",
 				Error:  "invalid file path: " + err.Error(),
 			}
+			releaseActiveConvFile(job.ID, source)
 			job.mu.Lock()
 			job.Results = append(job.Results, result)
 			job.Completed = i + 1
@@ -265,6 +341,13 @@ func runConversion(ctx context.Context, job *conversionJob, files []string, targ
 		if fileTargetExt == "" {
 			fileTargetExt = targetExt
 		}
+		if fileTargetExt == "" {
+			if shared.IsVideo(source) {
+				fileTargetExt = ".mp4"
+			} else {
+				fileTargetExt = ".webp"
+			}
+		}
 
 		result := ConversionResult{
 			Source:        source,
@@ -276,15 +359,22 @@ func runConversion(ctx context.Context, job *conversionJob, files []string, targ
 			origSize = info.Size()
 		}
 
-		dest, err := converter.ConvertFile(ctx, source, fileTargetExt, codec, hwaccel, "", av1CRF)
+		dest, err := convertFileFunc(ctx, source, fileTargetExt, codec, hwaccel, "", av1CRF)
 		if err != nil {
 			result.Status = "error"
 			result.Error = err.Error()
-		} else {
-			newSize := int64(0)
-			if info, err := os.Stat(dest); err == nil {
-				newSize = info.Size()
+		} else if info, statErr := os.Stat(dest); statErr != nil || info.Size() <= 0 {
+			result.Destination = dest
+			result.Status = "error"
+			result.OriginalSize = origSize
+			result.OriginalSizeFmt = shared.FormatFileSize(origSize)
+			if statErr != nil {
+				result.Error = fmt.Sprintf("converted output file missing or unreadable: %v", statErr)
+			} else {
+				result.Error = "converted output file is empty (0 bytes)"
 			}
+		} else {
+			newSize := info.Size()
 
 			result.Destination = dest
 			result.Status = "ok"
@@ -321,8 +411,15 @@ func runConversion(ctx context.Context, job *conversionJob, files []string, targ
 			if deleteOriginal && dest != "" {
 				absSrc, errSrc := filepath.Abs(source)
 				absDest, errDest := filepath.Abs(dest)
-				if errSrc == nil && errDest == nil && absSrc != absDest && newSize > 0 {
-					auditID, trashPath, _, trashErr := trash.MoveToTrash(ctx, job.Pool, source, "converter")
+				switch {
+				case errSrc != nil || errDest != nil:
+					result.DeleteError = "could not resolve paths before trashing original"
+					deleteFailures = append(deleteFailures, convDeleteFailure{Path: source, Error: result.DeleteError})
+				case absSrc == absDest:
+					result.DeleteError = "skipped deleting original: output path matches source"
+					deleteFailures = append(deleteFailures, convDeleteFailure{Path: source, Error: result.DeleteError})
+				default:
+					auditID, trashPath, _, trashErr := moveToTrashFunc(ctx, job.Pool, source, "converter")
 					if trashErr == nil {
 						result.SourceDeleted = true
 						result.TrashPath = trashPath
@@ -333,12 +430,15 @@ func runConversion(ctx context.Context, job *conversionJob, files []string, targ
 							"source":     "converter",
 						})
 					} else {
+						result.DeleteError = trashErr.Error()
+						deleteFailures = append(deleteFailures, convDeleteFailure{Path: source, Error: trashErr.Error()})
 						slog.Warn("converter failed to move original to trash", "file", source, "err", trashErr)
 					}
 				}
 			}
 		}
 
+		releaseActiveConvFile(job.ID, source)
 		job.mu.Lock()
 		job.Results = append(job.Results, result)
 		job.Completed = i + 1
@@ -369,18 +469,37 @@ func runConversion(ctx context.Context, job *conversionJob, files []string, targ
 	}
 	job.mu.Unlock()
 
-	// If originals were deleted, log a single summary audit operation for the deletions
-	if len(deletedSources) > 0 {
+	// Log summary audit operation whenever original cleanup was attempted (including failures)
+	if len(deletedSources) > 0 || len(deleteFailures) > 0 {
+		delStatus := "completed"
+		var delSummary string
+		switch {
+		case len(deletedSources) > 0 && len(deleteFailures) > 0:
+			delStatus = "partial"
+			delSummary = fmt.Sprintf("Moved %d converted original file(s) to Safe Trash (%d failed)", len(deletedSources), len(deleteFailures))
+		case len(deletedSources) == 0:
+			delStatus = "failed"
+			delSummary = fmt.Sprintf("Failed moving %d converted original file(s) to Safe Trash", len(deleteFailures))
+		default:
+			delSummary = fmt.Sprintf("Moved %d converted original file(s) to Safe Trash", len(deletedSources))
+		}
+
+		sampleFailures := deleteFailures
+		if len(sampleFailures) > 20 {
+			sampleFailures = sampleFailures[:20]
+		}
 		deleteMeta, _ := json.Marshal(map[string]interface{}{
-			"source": "converter",
-			"count":  len(deletedSources),
+			"source":       "converter",
+			"count":        len(deletedSources),
+			"failed_count": len(deleteFailures),
+			"failures":     sampleFailures,
 		})
 		delOp := database.AuditOperation{
 			Operation: "delete",
 			Source:    "converter",
-			Summary:   fmt.Sprintf("Moved %d converted original file(s) to Safe Trash", len(deletedSources)),
+			Summary:   delSummary,
 			ItemCount: len(deletedSources),
-			Status:    "completed",
+			Status:    delStatus,
 			Metadata:  deleteMeta,
 			CreatedAt: time.Now(),
 		}
@@ -398,6 +517,8 @@ func runConversion(ctx context.Context, job *conversionJob, files []string, targ
 			status = "partial"
 		} else if successCount == 0 {
 			status = "failed"
+		} else if len(deleteFailures) > 0 {
+			status = "partial"
 		}
 
 		usedExt := targetExt
@@ -423,18 +544,24 @@ func runConversion(ctx context.Context, job *conversionJob, files []string, targ
 			if failCount > 0 {
 				summary += fmt.Sprintf(" [%d failed]", failCount)
 			}
+			if len(deleteFailures) > 0 {
+				summary += fmt.Sprintf(" [%d original trash failed]", len(deleteFailures))
+			}
 		} else {
 			summary = fmt.Sprintf("Failed converting %d file(s) to %s", len(job.Results), usedExt)
 		}
 
 		bulkMetaBytes, _ := json.Marshal(map[string]interface{}{
-			"target_ext":  usedExt,
-			"codec":       codec,
-			"total_files": len(job.Results),
-			"successful":  successCount,
-			"failed":      failCount,
-			"orig_bytes":  totalOrigBytes,
-			"new_bytes":   totalNewBytes,
+			"target_ext":         usedExt,
+			"codec":              codec,
+			"total_files":        len(job.Results),
+			"successful":         successCount,
+			"failed":             failCount,
+			"orig_bytes":         totalOrigBytes,
+			"new_bytes":          totalNewBytes,
+			"delete_original":    deleteOriginal,
+			"trashed_count":      len(deletedSources),
+			"trash_failed_count": len(deleteFailures),
 		})
 
 		bulkOp := database.AuditOperation{
@@ -470,16 +597,57 @@ func convProgressMap(job *conversionJob) map[string]interface{} {
 	results := make([]ConversionResult, len(job.Results))
 	copy(results, job.Results)
 
-	return map[string]interface{}{
-		"id":           job.ID,
-		"status":       job.Status,
-		"total":        job.Total,
-		"completed":    job.Completed,
-		"progress":     job.Progress,
-		"current_file": job.CurrentFile,
-		"results":      results,
-		"error":        job.Error,
+	trashedCount := 0
+	trashFailedCount := 0
+	for _, r := range results {
+		if r.SourceDeleted {
+			trashedCount++
+		} else if r.DeleteError != "" {
+			trashFailedCount++
+		}
 	}
+
+	return map[string]interface{}{
+		"id":                 job.ID,
+		"status":             job.Status,
+		"total":              job.Total,
+		"completed":          job.Completed,
+		"progress":           job.Progress,
+		"current_file":       job.CurrentFile,
+		"delete_original":    job.DeleteOriginal,
+		"trashed_count":      trashedCount,
+		"trash_failed_count": trashFailedCount,
+		"results":            results,
+		"error":              job.Error,
+	}
+}
+
+func handleConverterActive(c *gin.Context) {
+	allJobs := conversionStore.List()
+	var activeJobs []*conversionJob
+	for _, job := range allJobs {
+		job.mu.RLock()
+		status := job.Status
+		job.mu.RUnlock()
+		if status == shared.JobStatusRunning || status == shared.JobStatusPending {
+			activeJobs = append(activeJobs, job)
+		}
+	}
+	sort.Slice(activeJobs, func(i, j int) bool {
+		return activeJobs[i].StartedAt.After(activeJobs[j].StartedAt)
+	})
+	respJobs := make([]map[string]interface{}, 0, len(activeJobs))
+	for _, j := range activeJobs {
+		respJobs = append(respJobs, convProgressMap(j))
+	}
+	var primary map[string]interface{}
+	if len(respJobs) > 0 {
+		primary = respJobs[0]
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"active": primary,
+		"jobs":   respJobs,
+	})
 }
 
 func handleConverterProgress(c *gin.Context) {

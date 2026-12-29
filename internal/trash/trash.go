@@ -3,6 +3,7 @@ package trash
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -10,6 +11,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/andreassag/morphic/internal/database"
@@ -56,6 +59,39 @@ type StandaloneMeta struct {
 	ReversedAt   *time.Time `json:"reversed_at,omitempty"`
 }
 
+type pathLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var (
+	trashPathMu sync.Mutex
+	trashLocks  = make(map[string]*pathLock)
+)
+
+// lockTrashPath serializes concurrent trash operations targeting the same canonical file path.
+func lockTrashPath(path string) func() {
+	trashPathMu.Lock()
+	entry, ok := trashLocks[path]
+	if !ok {
+		entry = &pathLock{}
+		trashLocks[path] = entry
+	}
+	entry.refs++
+	trashPathMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		trashPathMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(trashLocks, path)
+		}
+		trashPathMu.Unlock()
+	}
+}
+
 // MoveToTrash moves a file into the safe-trash store and logs an audit_log record.
 func MoveToTrash(ctx context.Context, pool *pgxpool.Pool, filePath string, origin ...string) (int64, string, int64, error) {
 	safePath, err := shared.ValidateSafePath(filePath)
@@ -63,6 +99,8 @@ func MoveToTrash(ctx context.Context, pool *pgxpool.Pool, filePath string, origi
 		return 0, "", 0, fmt.Errorf("validating file path: %w", err)
 	}
 	filePath = safePath
+	unlock := lockTrashPath(filePath)
+	defer unlock()
 
 	info, err := os.Stat(filePath)
 	if err != nil {
@@ -91,7 +129,7 @@ func MoveToTrash(ctx context.Context, pool *pgxpool.Pool, filePath string, origi
 	err = os.Rename(filePath, targetPath)
 	if err != nil {
 		// Fallback to copy + delete across mount points / devices
-		if err := copyAndDelete(filePath, targetPath); err != nil {
+		if err := copyAndDelete(ctx, filePath, targetPath); err != nil {
 			_ = os.RemoveAll(destDir)
 			return 0, "", 0, fmt.Errorf("moving file to trash: %w", err)
 		}
@@ -446,7 +484,7 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, auditID int64) error {
 	// Move file back
 	err := os.Rename(entry.TrashPath, entry.OriginalPath)
 	if err != nil {
-		if err := copyAndDelete(entry.TrashPath, entry.OriginalPath); err != nil {
+		if err := copyAndDelete(ctx, entry.TrashPath, entry.OriginalPath); err != nil {
 			return fmt.Errorf("restoring file: %w", err)
 		}
 	}
@@ -672,7 +710,125 @@ func StartAutoPurge(ctx context.Context, pool *pgxpool.Pool) {
 	}()
 }
 
-func copyAndDelete(src, dst string) error {
+const (
+	// Keep chunks below WSL2 9p default msize (65536) and avoid kernel copy_file_range
+	// page allocation failures (ENOMEM) across mount points.
+	trashCopyChunkSize    = 32 * 1024
+	maxCopyChunkRetries   = 5
+	maxTotalCopyRetries   = 32
+	defaultCopyRetryDelay = 50 * time.Millisecond
+)
+
+type copyReadSeeker interface {
+	io.ReadSeeker
+	io.Closer
+}
+
+func isTransientCopyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, syscall.ENOMEM) ||
+		errors.Is(err, syscall.EAGAIN) ||
+		errors.Is(err, syscall.ENOBUFS) ||
+		errors.Is(err, syscall.EINTR)
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func writeAllResilient(ctx context.Context, out io.Writer, data []byte, backoffBase time.Duration) error {
+	retries := 0
+	for len(data) > 0 {
+		n, err := out.Write(data)
+		if n > 0 {
+			data = data[n:]
+		}
+		if err == nil {
+			retries = 0
+			continue
+		}
+		if !isTransientCopyErr(err) || retries >= maxCopyChunkRetries {
+			return err
+		}
+		retries++
+		if sleepErr := sleepWithContext(ctx, backoffBase*time.Duration(1<<(retries-1))); sleepErr != nil {
+			return sleepErr
+		}
+	}
+	return nil
+}
+
+func copyChunksResilient(ctx context.Context, openSrc func() (copyReadSeeker, error), out io.Writer, backoffBase time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	in, err := openSrc()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if in != nil {
+			_ = in.Close()
+		}
+	}()
+
+	buf := make([]byte, trashCopyChunkSize)
+	var offset int64
+	consecutiveRetries := 0
+	totalRetries := 0
+
+	for {
+		n, readErr := in.Read(buf)
+		if n > 0 {
+			if err := writeAllResilient(ctx, out, buf[:n], backoffBase); err != nil {
+				return err
+			}
+			offset += int64(n)
+		}
+		if readErr == io.EOF {
+			return nil
+		}
+		if readErr == nil {
+			consecutiveRetries = 0
+			continue
+		}
+		if !isTransientCopyErr(readErr) || consecutiveRetries >= maxCopyChunkRetries || totalRetries >= maxTotalCopyRetries {
+			return readErr
+		}
+		consecutiveRetries++
+		totalRetries++
+		if err := sleepWithContext(ctx, backoffBase*time.Duration(1<<(consecutiveRetries-1))); err != nil {
+			return err
+		}
+		// Reopen the source handle after repeated failures to clear wedged kernel/9p buffers.
+		if consecutiveRetries >= 2 {
+			_ = in.Close()
+			in = nil
+			reopened, openErr := openSrc()
+			if openErr != nil {
+				return openErr
+			}
+			in = reopened
+		}
+		if _, seekErr := in.Seek(offset, io.SeekStart); seekErr != nil {
+			return seekErr
+		}
+	}
+}
+
+func copyAndDelete(ctx context.Context, src, dst string) error {
 	safeSrc, err := shared.ValidateSafePath(src)
 	if err != nil {
 		return fmt.Errorf("validating source path: %w", err)
@@ -682,24 +838,34 @@ func copyAndDelete(src, dst string) error {
 		return fmt.Errorf("validating destination path: %w", err)
 	}
 
-	in, err := os.Open(safeSrc)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-
 	out, err := os.Create(safeDst)
 	if err != nil {
 		return err
 	}
-	defer out.Close()
+	outClosed := false
+	defer func() {
+		if !outClosed {
+			_ = out.Close()
+		}
+	}()
 
-	if _, err := io.Copy(out, in); err != nil {
+	err = copyChunksResilient(ctx, func() (copyReadSeeker, error) {
+		return os.Open(safeSrc)
+	}, out, defaultCopyRetryDelay)
+	if err != nil {
+		_ = out.Close()
+		outClosed = true
 		_ = os.Remove(safeDst)
 		return err
 	}
-	_ = in.Close()
-	_ = out.Close()
+
+	// Ensure flushed write buffers succeed before deleting the source file.
+	if err := out.Close(); err != nil {
+		outClosed = true
+		_ = os.Remove(safeDst)
+		return err
+	}
+	outClosed = true
 
 	if err := os.Remove(safeSrc); err != nil {
 		_ = os.Remove(safeDst)

@@ -70,17 +70,15 @@ func init() {
 	ImageConversions = make(map[string][]string)
 	for ext := range shared.ImageExtensions {
 		norm := shared.NormaliseExt(ext)
-		if _, ok := canonicalImage[norm]; !ok {
-			continue
-		}
 		var targets []string
 		for t := range canonicalImage {
-			if t != norm {
+			if t != norm && t != ext {
 				targets = append(targets, t)
 			}
 		}
 		sort.Strings(targets)
 		ImageConversions[ext] = targets
+		ImageConversions[norm] = targets
 	}
 
 	VideoConversions = make(map[string][]string)
@@ -88,11 +86,12 @@ func init() {
 		norm := shared.NormaliseExt(ext)
 		var targets []string
 		for _, t := range allVideoTargets {
-			if t != norm {
+			if t != norm && t != ext {
 				targets = append(targets, t)
 			}
 		}
 		VideoConversions[ext] = targets
+		VideoConversions[norm] = targets
 	}
 }
 

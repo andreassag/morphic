@@ -49,6 +49,7 @@ window.convToggleSelectFile = Converter.convToggleSelectFile;
 window.toggleFullPaths = Converter.toggleFullPaths;
 window.convOnBatchContainerChange = Converter.convOnBatchContainerChange;
 window.convConvertBatch = Converter.convConvertBatch;
+window.convConvertRow = Converter.convConvertRow;
 window.convStopConvert = Converter.convStopConvert;
 window.convDeleteBatch = Converter.convDeleteBatch;
 
